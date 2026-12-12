@@ -68,7 +68,10 @@ public class MainActivity extends Activity {
         bridge = new GyroBridge(this);
         web.addJavascriptInterface(bridge, "Native");
         web.setWebViewClient(new WebViewClient() {
-            @Override public void onPageFinished(WebView v, String url) { applyAll(); }
+            @Override public void onPageFinished(WebView v, String url) {
+                injectAdapter(v);
+                applyAll();
+            }
         });
         root.addView(web, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -138,6 +141,7 @@ public class MainActivity extends Activity {
         });
 
         setContentView(root);
+        PageStore.migrateOnce(this);
         web.loadUrl(previewUrl());
         hideBars();
     }
@@ -201,18 +205,33 @@ public class MainActivity extends Activity {
         stack.addView(v, lp);
     }
 
+    private void injectAdapter(WebView v) {
+        try {
+            v.evaluateJavascript(PageStore.adapterJs(this), null);
+        } catch (Throwable ignored) {}
+    }
+
     private void toggleAdjust() {
         if (web == null) return;
-        if (!adjusting) {
-            web.evaluateJavascript("window.__enterAdjust && window.__enterAdjust()", null);
-            adjusting = true;
-            adjustBtn.setText("保存机位");
-            cancelBtn.setVisibility(View.VISIBLE);
-            Toast.makeText(this, "拖动转向 · 双指缩放 · 点「保存机位」保存",
-                    Toast.LENGTH_LONG).show();
-        } else {
-            savePose();
-        }
+        if (adjusting) { savePose(); return; }
+        web.evaluateJavascript(
+                "(function(){try{return !!(window.__enterAdjust&&window.__enterAdjust());}catch(e){return false;}})()",
+                new ValueCallback<String>() {
+                    @Override public void onReceiveValue(String value) {
+                        if (!"true".equals(value)) {
+                            Toast.makeText(MainActivity.this,
+                                    "这个页面暂时接管不了相机（没识别到 3D 渲染器或画布）",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        adjusting = true;
+                        adjustBtn.setText("保存机位");
+                        cancelBtn.setVisibility(View.VISIBLE);
+                        Toast.makeText(MainActivity.this,
+                                "单指转向 · 双指平移/缩放 · 点「保存机位」保存",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
     }
 
     private void savePose() {
@@ -627,6 +646,7 @@ public class MainActivity extends Activity {
         if (web != null) {
             web.onResume();
             web.evaluateJavascript("window.__setPaused && window.__setPaused(false)", null);
+            injectAdapter(web);
             applyAll();
         }
         if (bridge != null) bridge.resume();

@@ -76,8 +76,19 @@
     var a = [+px, +py, +pz, +tx, +ty, +tz];
     for (var i = 0; i < 6; i++) { if (!isFinite(a[i])) { camPose = null; return; } }
     camPose = a;
+    if (mode === 'fallback' && fallback) {
+      fallback.tx = a[0]; fallback.ty = a[1];
+      fallback.zoom = Math.max(1, a[2] || 1);
+      applyFallbackTransform();
+    }
   };
-  window.__clearCameraPose = function(){ camPose = null; };
+  window.__clearCameraPose = function(){
+    camPose = null;
+    if (mode === 'fallback' && fallback) {
+      fallback.tx = 0; fallback.ty = 0; fallback.zoom = 1;
+      applyFallbackTransform();
+    }
+  };
   window.__getCameraPose = function(){ return camPose ? camPose.slice() : null; };
   function poseFromCamera(){
     var cam = lastCam;
@@ -86,7 +97,12 @@
     return [cam.position.x, cam.position.y, cam.position.z, t[0], t[1], t[2]];
   }
   window.__enterAdjust = function(){
-    var pose = camPose ? camPose.slice() : poseFromCamera();
+    var pose = null;
+    if (mode === 'fallback' && fallback) {
+      pose = camPose ? camPose.slice() : [fallback.tx, fallback.ty, fallback.zoom, 0, 0, 0];
+    } else if (mode === 'hoshi' || mode === 'generic') {
+      pose = camPose ? camPose.slice() : poseFromCamera();
+    }
     if (!pose) return false;
     camPose = pose;
     adjust.backup = pose.slice();
@@ -104,6 +120,11 @@
   };
   window.__cancelAdjust = function(){
     camPose = adjust.backup ? adjust.backup.slice() : null;
+    if (mode === 'fallback' && fallback && camPose) {
+      fallback.tx = camPose[0]; fallback.ty = camPose[1];
+      fallback.zoom = Math.max(1, camPose[2] || 1);
+      applyFallbackTransform();
+    }
     window.__exitAdjust();
   };
   var touchState = { x: 0, y: 0, d: 0, mx: 0, my: 0 };
@@ -127,6 +148,24 @@
   }
   function onTM(e){
     e.preventDefault(); e.stopPropagation();
+    if (mode === 'fallback') {
+      if (!fallback) return;
+      if (e.touches.length === 1) {
+        fallback.tx += e.touches[0].clientX - touchState.x;
+        fallback.ty += e.touches[0].clientY - touchState.y;
+        touchState.x = e.touches[0].clientX;
+        touchState.y = e.touches[0].clientY;
+        applyFallbackTransform();
+      } else if (e.touches.length === 2) {
+        var fd = touchDist(e.touches);
+        if (touchState.d > 0) {
+          fallback.zoom = clamp(fallback.zoom * (fd / touchState.d), 1, 4);
+        }
+        touchState.d = fd;
+        applyFallbackTransform();
+      }
+      return;
+    }
     if (!camPose) return;
     if (e.touches.length === 1) {
       var dx = e.touches[0].clientX - touchState.x;
@@ -190,6 +229,76 @@
       return [A.controls.target.x, A.controls.target.y, A.controls.target.z];
     }
     return genericTarget(cam);
+  }
+
+  // ================= last-resort fallback: CSS-transform the page canvas =================
+  var fallback = null;
+  var fbStarted = false;
+  function findBiggestCanvas(){
+    var best = null, area = 0;
+    try {
+      var list = document.querySelectorAll('canvas');
+      for (var i = 0; i < list.length; i++) {
+        var c = list[i];
+        var a = (c.clientWidth || c.width || 0) * (c.clientHeight || c.height || 0);
+        if (a > area) { area = a; best = c; }
+      }
+    } catch (e) {}
+    return best;
+  }
+  function setupFallback(){
+    var c = findBiggestCanvas();
+    if (!c) return false;
+    var el = c;
+    try {
+      if (c.style && c.style.transform && c.style.transform !== '' && c.parentElement) el = c.parentElement;
+    } catch (e) {}
+    fallback = { el: el, tx: 0, ty: 0, zoom: 1 };
+    if (camPose && isFinite(camPose[0])) {
+      fallback.tx = camPose[0] || 0;
+      fallback.ty = camPose[1] || 0;
+      fallback.zoom = Math.max(1, camPose[2] || 1);
+    }
+    return true;
+  }
+  function startFallbackLoop(){
+    if (fbStarted) return;
+    fbStarted = true;
+    var last = performance.now();
+    (function tick(){
+      if (mode !== 'fallback') return;
+      var now = performance.now();
+      var dt = Math.min(0.12, (now - last) / 1000) || 0.016;
+      last = now;
+      if (!adjust.on) stepOffsets(dt);
+      applyFallbackTransform();
+      origRAF(tick);
+    })();
+  }
+  function clearFallback(){
+    if (fallback && fallback.el) {
+      try {
+        fallback.el.style.transform = '';
+        fallback.el.style.transformOrigin = '';
+        fallback.el.style.willChange = '';
+      } catch (e) {}
+    }
+    fallback = null;
+  }
+  function applyFallbackTransform(){
+    if (!fallback || !fallback.el) return;
+    var W = window.innerWidth || 1080, H = window.innerHeight || 1920;
+    var tx = fallback.tx, ty = fallback.ty;
+    if (!adjust.on) {
+      tx -= sy * W * 0.22;
+      ty += sp * H * 0.14;
+    }
+    var z = Math.max(1, fallback.zoom) * 1.04;
+    var st = fallback.el.style;
+    st.transformOrigin = '50% 50%';
+    st.transform = 'translate3d(' + tx.toFixed(1) + 'px,' + ty.toFixed(1) + 'px,0) scale(' + z.toFixed(3) + ')';
+    st.willChange = 'transform';
+    camPose = [fallback.tx, fallback.ty, fallback.zoom, 0, 0, 0];
   }
 
   // ================= small quaternion / vector math =================
@@ -372,20 +481,32 @@
         if (v && v.isWebGLRenderer) return v;
       }
     } catch (e) {}
-    var names = ['THREE', 'scene', 'world', 'app', 'APP', 'viewer', 'view', 'engine', 'game', 'main', 'demo', 'renderer', 'three'];
+    var seen = [];
+    function scan(obj, depth){
+      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
+      if (depth > 2 || seen.length > 500) return null;
+      for (var s0 = 0; s0 < seen.length; s0++) if (seen[s0] === obj) return null;
+      seen.push(obj);
+      var keys;
+      try { keys = Object.keys(obj); } catch (e) { return null; }
+      for (var i = 0; i < keys.length && i < 80; i++) {
+        var w;
+        try { w = obj[keys[i]]; } catch (e) { continue; }
+        if (!w || (typeof w !== 'object' && typeof w !== 'function')) continue;
+        if (w.isWebGLRenderer) return w;
+        if (depth < 2) {
+          var r = scan(w, depth + 1);
+          if (r) return r;
+        }
+      }
+      return null;
+    }
+    var names = ['THREE', 'app', 'APP', 'App', 'scene', 'world', 'viewer', 'view', 'engine', 'game',
+                 'main', 'demo', 'renderer', 'three', 'gl', 'stage', 'viz', 'model', 'art', 'experience'];
     for (var i = 0; i < names.length; i++) {
       try {
-        var o = window[names[i]];
-        if (!o) continue;
-        if (o.isWebGLRenderer) return o;
-        if (typeof o === 'object' || typeof o === 'function') {
-          for (var k2 in o) {
-            try {
-              var w = o[k2];
-              if (w && w.isWebGLRenderer) return w;
-            } catch (e) {}
-          }
-        }
+        var rr = scan(window[names[i]], 0);
+        if (rr) return rr;
       } catch (e) {}
     }
     return null;
@@ -396,6 +517,35 @@
       R.setPixelRatio(quality.cur);
       R.setSize(window.innerWidth, window.innerHeight, false);
     } catch (e) {}
+  }
+  var genericPatched = false;
+  function patchProto(proto){
+    if (!proto || typeof proto.render !== 'function' || proto.render.__mowu) return genericPatched;
+    var orig = proto.render;
+    var wrapped = function(scene, camera){
+      if (this && this.isWebGLRenderer) R = this;
+      if (mode !== 'generic' && mode !== 'hoshi') {
+        mode = 'generic';
+        clearFallback();
+        try { quality.cur = quality.target; applyPixelRatio(); } catch (e) {}
+      }
+      if (camera && camera.isCamera && camera.position && camera.quaternion) {
+        var saved = beginFrame(camera, null);
+        var ret = orig.apply(this, arguments);
+        endFrame(camera, saved);
+        return ret;
+      }
+      return orig.apply(this, arguments);
+    };
+    wrapped.__mowu = true;
+    proto.render = wrapped;
+    genericPatched = true;
+    return true;
+  }
+  function patchThreeGlobal(){
+    var T = window.THREE;
+    if (T && T.WebGLRenderer && T.WebGLRenderer.prototype) return patchProto(T.WebGLRenderer.prototype);
+    return false;
   }
   function installHoshi(){
     var A = window.__APP_DEBUG__;
@@ -416,21 +566,8 @@
     };
     R = rend;
   }
-  function installGeneric(rend){
-    var proto = Object.getPrototypeOf(rend);
-    var orig = proto.render;
-    proto.render = function(scene, camera){
-      if (camera && camera.isCamera && camera.position && camera.quaternion) {
-        var saved = beginFrame(camera, null);
-        orig.apply(this, arguments);
-        endFrame(camera, saved);
-      } else {
-        return orig.apply(this, arguments);
-      }
-    };
-  }
   function tryHook(){
-    if (mode !== 'none') return true;
+    if (mode === 'hoshi' || mode === 'generic') return true;
     var A = window.__APP_DEBUG__;
     if (A && A.ready && A.renderer && A.camera) {
       mode = 'hoshi';
@@ -442,11 +579,14 @@
     var r = findRenderer();
     if (r) {
       mode = 'generic';
-      installGeneric(r);
+      clearFallback();
+      R = r;
+      patchProto(Object.getPrototypeOf(r));
       quality.cur = quality.target;
       applyPixelRatio();
       return true;
     }
+    patchThreeGlobal();
     return false;
   }
 
@@ -504,9 +644,28 @@
   if (search.indexOf('stats=1') >= 0) setStats(true);
 
   // ================= boot =================
+  var bootStart = performance.now();
   function boot(){
-    if (!tryHook()) { setTimeout(boot, 150); return; }
-    if (isWall) window.__setFpsCap(60);
+    if (mode !== 'none') {
+      if (isWall) window.__setFpsCap(60);
+      return;
+    }
+    if (tryHook()) {
+      if (isWall) window.__setFpsCap(60);
+      return;
+    }
+    var waited = performance.now() - bootStart;
+    if (waited > 2500 && !fallback) {
+      if (setupFallback()) {
+        mode = 'fallback';
+        applyFallbackTransform();
+        startFallbackLoop();
+        if (isWall) window.__setFpsCap(60);
+        return;
+      }
+    }
+    if (waited > 60000) return;
+    setTimeout(boot, 150);
   }
   if (document.readyState === 'complete') boot(); else window.addEventListener('load', boot);
 })();

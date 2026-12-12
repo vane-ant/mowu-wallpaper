@@ -177,6 +177,7 @@ public class RainWallpaper extends WallpaperService {
                     @Override public void onPageFinished(WebView view, String url) {
                         Log.i(TAG, "page finished " + url);
                         view.evaluateJavascript("window.__setPaused && window.__setPaused(false)", null);
+                        injectAdapter(view);
                         applyAll();
                     }
                 });
@@ -188,6 +189,7 @@ public class RainWallpaper extends WallpaperService {
                 pres.setContentView(web);
                 pres.show();
 
+                PageStore.migrateOnce(RainWallpaper.this);
                 String url = buildUrl();
                 web.loadUrl(url);
 
@@ -198,6 +200,12 @@ public class RainWallpaper extends WallpaperService {
                 Log.e(TAG, "build failed", t);
                 teardown();
             }
+        }
+
+        private void injectAdapter(WebView view) {
+            try {
+                view.evaluateJavascript(PageStore.adapterJs(RainWallpaper.this), null);
+            } catch (Throwable ignored) {}
         }
 
         private String buildUrl() {

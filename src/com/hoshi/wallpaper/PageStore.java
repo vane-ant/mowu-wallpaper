@@ -43,6 +43,50 @@ public class PageStore {
         return name;
     }
 
+    private static String adapterCache = null;
+
+    /** Adapter JS is injected into the live page by the app itself (works even if the page blocks inline scripts). */
+    public static synchronized String adapterJs(Context c) throws IOException {
+        if (adapterCache == null) adapterCache = adapterSource(c);
+        return adapterCache;
+    }
+
+    private static boolean migrated = false;
+
+    /** Removes the adapter block that old versions wrote into imported pages, so the runtime injection takes over. */
+    public static synchronized void migrateOnce(Context c) {
+        if (migrated) return;
+        migrated = true;
+        File f = current(c);
+        if (!f.isFile()) return;
+        try {
+            byte[] raw = readFile(f);
+            String html = new String(raw, UTF8);
+            if (!html.contains("__WALLPAPER_ADAPTER__")) return;
+            String out = stripInjected(html);
+            if (!out.equals(html)) {
+                FileOutputStream fo = new FileOutputStream(f);
+                try { fo.write(out.getBytes(UTF8)); } finally { try { fo.close(); } catch (IOException ignored) {} }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String stripInjected(String html) {
+        int body = html.toLowerCase(Locale.US).lastIndexOf("</body>");
+        int end = body >= 0 ? body : html.length();
+        int open = html.lastIndexOf("<script", end);
+        if (open < 0) return html;
+        int close = html.indexOf("</script>", open);
+        if (close < 0) return html;
+        if (!html.substring(open, close).contains("__WALLPAPER_ADAPTER__")) return html;
+        return html.substring(0, open) + html.substring(close + 9);
+    }
+
+    private static byte[] readFile(File f) throws IOException {
+        InputStream in = new java.io.FileInputStream(f);
+        try { return readBytes(in); } finally { try { in.close(); } catch (IOException ignored) {} }
+    }
+
     static String adapterSource(Context c) throws IOException {
         InputStream in = c.getAssets().open("adapter.js");
         try {
@@ -74,11 +118,11 @@ public class PageStore {
         if (!low.contains("<html") && !low.contains("<script") && !low.contains("<!doctype")) {
             throw new IOException("这个文件看起来不是网页（HTML）");
         }
-        String out = inject(html, adapterSource(c));
+        // store the page verbatim; the adapter is injected at runtime by the app
         File f = current(c);
         FileOutputStream fo = new FileOutputStream(f);
         try {
-            fo.write(out.getBytes(UTF8));
+            fo.write(bytes);
             fo.flush();
         } finally {
             try { fo.close(); } catch (IOException ignored) {}
