@@ -16,6 +16,8 @@ import java.util.Locale;
 /** Holds the active web page (bundled default or a user-picked HTML file with the adapter injected). */
 public class PageStore {
     private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final Charset LATIN1 = Charset.forName("ISO-8859-1");
+    private static final String ADAPTER_TAG = "<script src=\"adapter.js\"></script>";
     private static final int MAX_BYTES = 32 * 1024 * 1024;
 
     public static File dir(Context c) {
@@ -68,6 +70,41 @@ public class PageStore {
                 FileOutputStream fo = new FileOutputStream(f);
                 try { fo.write(out.getBytes(UTF8)); } finally { try { fo.close(); } catch (IOException ignored) {} }
             }
+        } catch (Throwable ignored) {}
+        ensureAdapter(c);
+    }
+
+    /** Writes adapter.js next to the page and makes sure it is loaded at document start (hooks WebGL early). */
+    public static void ensureAdapter(Context c) {
+        if (!hasCustom(c)) return;
+        try {
+            byte[] js = readBytes(c.getAssets().open("adapter.js"));
+            FileOutputStream fo = new FileOutputStream(new File(dir(c), "adapter.js"));
+            try { fo.write(js); } finally { try { fo.close(); } catch (IOException ignored) {} }
+        } catch (Throwable ignored) {}
+        File f = current(c);
+        try {
+            byte[] raw = readFile(f);
+            String txt = new String(raw, LATIN1);
+            String low = txt.toLowerCase(Locale.US);
+            if (low.contains("adapter.js")) return;
+            int insert = -1;
+            int head = low.indexOf("<head");
+            if (head >= 0) {
+                int gt = txt.indexOf('>', head);
+                if (gt > 0) insert = gt + 1;
+            }
+            if (insert < 0) {
+                int html = low.indexOf("<html");
+                if (html >= 0) {
+                    int gt = txt.indexOf('>', html);
+                    if (gt > 0) insert = gt + 1;
+                }
+            }
+            if (insert < 0) insert = 0;
+            String out = txt.substring(0, insert) + ADAPTER_TAG + txt.substring(insert);
+            FileOutputStream fo = new FileOutputStream(f);
+            try { fo.write(out.getBytes(LATIN1)); } finally { try { fo.close(); } catch (IOException ignored) {} }
         } catch (Throwable ignored) {}
     }
 
@@ -137,6 +174,7 @@ public class PageStore {
             if (cur != null) try { cur.close(); } catch (Throwable ignored) {}
         }
         if (name == null) name = "";
+        ensureAdapter(c);
         return name.length() == 0 ? "自定义网页" : name;
     }
 

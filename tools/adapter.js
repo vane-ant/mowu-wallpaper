@@ -77,16 +77,23 @@
     for (var i = 0; i < 6; i++) { if (!isFinite(a[i])) { camPose = null; return; } }
     camPose = a;
     if (mode === 'fallback' && fallback) {
-      fallback.tx = a[0]; fallback.ty = a[1];
-      fallback.zoom = Math.max(1, a[2] || 1);
+      fallback.yaw = a[0] || 0; fallback.pitch = a[1] || 0;
+      fallback.panX = a[2] || 0; fallback.panY = a[3] || 0;
+      fallback.zoom = Math.max(1, a[4] || 1);
       applyFallbackTransform();
+    } else if (mode === 'webgl') {
+      glHook.poseYaw = a[0] || 0;
+      glHook.posePitch = a[1] || 0;
+      glHook.poseZoom = Math.max(0.5, a[4] || 1);
     }
   };
   window.__clearCameraPose = function(){
     camPose = null;
     if (mode === 'fallback' && fallback) {
-      fallback.tx = 0; fallback.ty = 0; fallback.zoom = 1;
+      fallback.yaw = 0; fallback.pitch = 0; fallback.panX = 0; fallback.panY = 0; fallback.zoom = 1;
       applyFallbackTransform();
+    } else if (mode === 'webgl') {
+      glHook.poseYaw = 0; glHook.posePitch = 0; glHook.poseZoom = 1;
     }
   };
   window.__getCameraPose = function(){ return camPose ? camPose.slice() : null; };
@@ -99,7 +106,9 @@
   window.__enterAdjust = function(){
     var pose = null;
     if (mode === 'fallback' && fallback) {
-      pose = camPose ? camPose.slice() : [fallback.tx, fallback.ty, fallback.zoom, 0, 0, 0];
+      pose = camPose ? camPose.slice() : [fallback.yaw, fallback.pitch, fallback.panX, fallback.panY, fallback.zoom, 0];
+    } else if (mode === 'webgl') {
+      pose = camPose ? camPose.slice() : [glHook.poseYaw, glHook.posePitch, 0, 0, glHook.poseZoom, 0];
     } else if (mode === 'hoshi' || mode === 'generic') {
       pose = camPose ? camPose.slice() : poseFromCamera();
     }
@@ -121,9 +130,14 @@
   window.__cancelAdjust = function(){
     camPose = adjust.backup ? adjust.backup.slice() : null;
     if (mode === 'fallback' && fallback && camPose) {
-      fallback.tx = camPose[0]; fallback.ty = camPose[1];
-      fallback.zoom = Math.max(1, camPose[2] || 1);
+      fallback.yaw = camPose[0] || 0; fallback.pitch = camPose[1] || 0;
+      fallback.panX = camPose[2] || 0; fallback.panY = camPose[3] || 0;
+      fallback.zoom = Math.max(1, camPose[4] || 1);
       applyFallbackTransform();
+    } else if (mode === 'webgl' && camPose) {
+      glHook.poseYaw = camPose[0] || 0;
+      glHook.posePitch = camPose[1] || 0;
+      glHook.poseZoom = Math.max(0.5, camPose[4] || 1);
     }
     window.__exitAdjust();
   };
@@ -151,18 +165,43 @@
     if (mode === 'fallback') {
       if (!fallback) return;
       if (e.touches.length === 1) {
-        fallback.tx += e.touches[0].clientX - touchState.x;
-        fallback.ty += e.touches[0].clientY - touchState.y;
+        var fdx = e.touches[0].clientX - touchState.x;
+        var fdy = e.touches[0].clientY - touchState.y;
         touchState.x = e.touches[0].clientX;
         touchState.y = e.touches[0].clientY;
+        fallback.yaw -= fdx * 0.004;
+        fallback.pitch = clamp(fallback.pitch + fdy * 0.004, -0.5, 0.5);
         applyFallbackTransform();
       } else if (e.touches.length === 2) {
         var fd = touchDist(e.touches);
+        var fm = touchMid(e.touches);
         if (touchState.d > 0) {
           fallback.zoom = clamp(fallback.zoom * (fd / touchState.d), 1, 4);
         }
+        fallback.panX += fm[0] - touchState.mx;
+        fallback.panY += fm[1] - touchState.my;
         touchState.d = fd;
+        touchState.mx = fm[0]; touchState.my = fm[1];
         applyFallbackTransform();
+      }
+      return;
+    }
+    if (mode === 'webgl') {
+      if (e.touches.length === 1) {
+        var gdx = e.touches[0].clientX - touchState.x;
+        var gdy = e.touches[0].clientY - touchState.y;
+        touchState.x = e.touches[0].clientX;
+        touchState.y = e.touches[0].clientY;
+        glHook.poseYaw -= gdx * 0.004;
+        glHook.posePitch = clamp(glHook.posePitch + gdy * 0.004, -0.9, 0.9);
+        camPose = [glHook.poseYaw, glHook.posePitch, 0, 0, glHook.poseZoom, 0];
+      } else if (e.touches.length === 2) {
+        var gd = touchDist(e.touches);
+        if (touchState.d > 0) {
+          glHook.poseZoom = clamp(glHook.poseZoom * (gd / touchState.d), 0.5, 3);
+        }
+        touchState.d = gd;
+        camPose = [glHook.poseYaw, glHook.posePitch, 0, 0, glHook.poseZoom, 0];
       }
       return;
     }
@@ -231,33 +270,46 @@
     return genericTarget(cam);
   }
 
-  // ================= last-resort fallback: CSS-transform the page canvas =================
+  // ================= CSS-3D fallback (any page surface) =================
   var fallback = null;
   var fbStarted = false;
-  function findBiggestCanvas(){
-    var best = null, area = 0;
+
+  function collectSurfaces(){
+    var out = [];
+    function push(root) {
+      if (!root || !root.querySelectorAll) return;
+      var list;
+      try { list = root.querySelectorAll('canvas,iframe,video,spline-viewer,model-viewer'); } catch (e) { return; }
+      for (var i = 0; i < list.length; i++) out.push(list[i]);
+    }
     try {
-      var list = document.querySelectorAll('canvas');
-      for (var i = 0; i < list.length; i++) {
-        var c = list[i];
-        var a = (c.clientWidth || c.width || 0) * (c.clientHeight || c.height || 0);
-        if (a > area) { area = a; best = c; }
+      push(document);
+      var all = document.querySelectorAll('*');
+      var n = Math.min(all.length, 2000);
+      for (var i = 0; i < n; i++) {
+        var el = all[i];
+        try { if (el && el.shadowRoot) push(el.shadowRoot); } catch (e) {}
       }
     } catch (e) {}
-    return best;
+    return out;
   }
+
   function setupFallback(){
-    var c = findBiggestCanvas();
-    if (!c) return false;
-    var el = c;
-    try {
-      if (c.style && c.style.transform && c.style.transform !== '' && c.parentElement) el = c.parentElement;
-    } catch (e) {}
-    fallback = { el: el, tx: 0, ty: 0, zoom: 1 };
+    var list = collectSurfaces();
+    var best = null, area = 0, tag = '';
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      var a = (el.clientWidth || 0) * (el.clientHeight || 0);
+      if (a > area) { area = a; best = el; tag = String(el.tagName || '').toLowerCase(); }
+    }
+    if (!best || area < 40000) return false;
+    fallback = { el: best, tag: tag, yaw: 0, pitch: 0, panX: 0, panY: 0, zoom: 1 };
     if (camPose && isFinite(camPose[0])) {
-      fallback.tx = camPose[0] || 0;
-      fallback.ty = camPose[1] || 0;
-      fallback.zoom = Math.max(1, camPose[2] || 1);
+      fallback.yaw = camPose[0] || 0;
+      fallback.pitch = camPose[1] || 0;
+      fallback.panX = camPose[2] || 0;
+      fallback.panY = camPose[3] || 0;
+      fallback.zoom = Math.max(1, camPose[4] || 1);
     }
     return true;
   }
@@ -288,17 +340,135 @@
   function applyFallbackTransform(){
     if (!fallback || !fallback.el) return;
     var W = window.innerWidth || 1080, H = window.innerHeight || 1920;
-    var tx = fallback.tx, ty = fallback.ty;
+    var yaw = fallback.yaw, pitch = fallback.pitch;
+    var px = fallback.panX, py = fallback.panY;
     if (!adjust.on) {
-      tx -= sy * W * 0.22;
-      ty += sp * H * 0.14;
+      yaw += sy * 0.40;
+      pitch += sp * 0.32;
+      px -= sy * W * 0.05;
+      py += sp * H * 0.04;
     }
-    var z = Math.max(1, fallback.zoom) * 1.04;
+    var z = Math.max(1, fallback.zoom) * 1.05;
     var st = fallback.el.style;
     st.transformOrigin = '50% 50%';
-    st.transform = 'translate3d(' + tx.toFixed(1) + 'px,' + ty.toFixed(1) + 'px,0) scale(' + z.toFixed(3) + ')';
+    st.transform = 'translate3d(' + px.toFixed(1) + 'px,' + py.toFixed(1) + 'px,0) scale(' + z.toFixed(3) +
+                   ') perspective(1100px) rotateY(' + (-yaw).toFixed(4) + 'rad) rotateX(' + pitch.toFixed(4) + 'rad)';
     st.willChange = 'transform';
-    camPose = [fallback.tx, fallback.ty, fallback.zoom, 0, 0, 0];
+    camPose = [fallback.yaw, fallback.pitch, fallback.panX, fallback.panY, fallback.zoom, 0];
+  }
+
+  // ================= generic WebGL hook (works for bundled engines) =================
+  var glHook = {
+    names: (typeof WeakMap !== 'undefined') ? new WeakMap() : null,
+    seen: false, hits: 0, poseYaw: 0, posePitch: 0, poseZoom: 1
+  };
+  var glLoop = false;
+  var mRot = new Float32Array(16);
+  var mTmp = new Float32Array(16);
+
+  function classifyMatrix(name){
+    var s = String(name).toLowerCase().replace(/[^a-z]/g, '');
+    if (!s) return '';
+    var proj = s.indexOf('projection') >= 0 || s.indexOf('proj') >= 0;
+    var view = s.indexOf('view') >= 0 || s.indexOf('camera') >= 0;
+    if (s.indexOf('mvp') >= 0) return '';
+    if (proj && view) return '';
+    if (proj) return 'proj';
+    if (view) return 'view';
+    return '';
+  }
+
+  function buildRot(yaw, pitch){
+    var cy = Math.cos(-yaw), sy2 = Math.sin(-yaw);
+    var cp = Math.cos(pitch), sp2 = Math.sin(pitch);
+    // R = Ry(-yaw) * Rx(pitch), column-major
+    mRot[0] = cy;        mRot[1] = 0;    mRot[2] = -sy2;    mRot[3] = 0;
+    mRot[4] = sy2 * sp2; mRot[5] = cp;   mRot[6] = cy * sp2; mRot[7] = 0;
+    mRot[8] = sy2 * cp;  mRot[9] = -sp2; mRot[10] = cy * cp; mRot[11] = 0;
+    mRot[12] = 0; mRot[13] = 0; mRot[14] = 0; mRot[15] = 1;
+  }
+  function mulInto(out, a, b){
+    for (var c = 0; c < 4; c++) {
+      var b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+      for (var r = 0; r < 4; r++) {
+        out[c * 4 + r] = a[r] * b0 + a[4 + r] * b1 + a[8 + r] * b2 + a[12 + r] * b3;
+      }
+    }
+  }
+  function liveYaw(){ return glHook.poseYaw + (adjust.on ? 0 : sy); }
+  function livePitch(){ return glHook.posePitch + (adjust.on ? 0 : sp); }
+
+  function installGLHooks(){
+    var protos = [];
+    try { if (window.WebGLRenderingContext && window.WebGLRenderingContext.prototype) protos.push(window.WebGLRenderingContext.prototype); } catch (e) {}
+    try { if (window.WebGL2RenderingContext && window.WebGL2RenderingContext.prototype) protos.push(window.WebGL2RenderingContext.prototype); } catch (e) {}
+    for (var i = 0; i < protos.length; i++) {
+      (function (proto) {
+        var gul = proto.getUniformLocation;
+        if (gul && !gul.__mowu) {
+          var wrappedGul = function (program, name) {
+            var loc = gul.call(this, program, name);
+            try { if (loc && glHook.names) glHook.names.set(loc, name); } catch (e) {}
+            return loc;
+          };
+          wrappedGul.__mowu = true;
+          proto.getUniformLocation = wrappedGul;
+        }
+        var um4 = proto.uniformMatrix4fv;
+        if (um4 && !um4.__mowu) {
+          var wrappedUm4 = function (loc, transpose, value) {
+            try {
+              var name = glHook.names ? glHook.names.get(loc) : null;
+              if (name && value && value.length >= 16 && transpose === false) {
+                var kind = classifyMatrix(name);
+                if (kind) {
+                  glHook.seen = true;
+                  glHook.hits++;
+                  if (mode === 'webgl') {
+                    if (kind === 'proj') {
+                      var z = glHook.poseZoom;
+                      if (z && Math.abs(z - 1) > 1e-3) {
+                        for (var i = 0; i < 16; i++) mTmp[i] = value[i];
+                        mTmp[0] *= z; mTmp[5] *= z;
+                        return um4.call(this, loc, transpose, mTmp);
+                      }
+                    } else {
+                      var y = liveYaw(), p = livePitch();
+                      if (Math.abs(y) > 1e-4 || Math.abs(p) > 1e-4) {
+                        buildRot(y, p);
+                        mulInto(mTmp, mRot, value);
+                        return um4.call(this, loc, transpose, mTmp);
+                      }
+                    }
+                  }
+                }
+              }
+            } catch (e) {}
+            return um4.apply(this, arguments);
+          };
+          wrappedUm4.__mowu = true;
+          proto.uniformMatrix4fv = wrappedUm4;
+        }
+      })(protos[i]);
+    }
+  }
+
+  // install as early as possible so the page's own getUniformLocation calls are recorded
+  try { installGLHooks(); } catch (e) {}
+
+  function startWebGLLoop(){
+    if (glLoop) return;
+    glLoop = true;
+    var last = performance.now();
+    (function tick(){
+      if (mode !== 'webgl') return;
+      var now = performance.now();
+      var dt = Math.min(0.12, (now - last) / 1000) || 0.016;
+      last = now;
+      if (!adjust.on) stepOffsets(dt);
+      camPose = [glHook.poseYaw, glHook.posePitch, 0, 0, glHook.poseZoom, 0];
+      origRAF(tick);
+    })();
   }
 
   // ================= small quaternion / vector math =================
@@ -620,7 +790,8 @@
     var t = 'fps=' + Math.round(fpsNow) + ' calls=' + calls + ' tris=' + tris + '\n' +
             'pr=' + (Math.round(pr * 100) / 100) + ' buf=' +
             (R && R.domElement ? (R.domElement.width + 'x' + R.domElement.height) : '?') +
-            ' mode=' + mode + '\n' +
+            ' mode=' + mode + (fallback ? (' fb=' + fallback.tag) : '') +
+            (glHook.seen ? (' gl=' + glHook.hits) : '') + '\n' +
             'gyro=' + (gyroState.ok
               ? (gyroState.yaw * 57.3).toFixed(1) + ',' + (gyroState.pitch * 57.3).toFixed(1) + '°'
               : 'none');
@@ -646,6 +817,7 @@
   // ================= boot =================
   var bootStart = performance.now();
   function boot(){
+    try { installGLHooks(); } catch (e) {}
     if (mode !== 'none') {
       if (isWall) window.__setFpsCap(60);
       return;
@@ -655,6 +827,12 @@
       return;
     }
     var waited = performance.now() - bootStart;
+    if (glHook.seen) {
+      mode = 'webgl';
+      startWebGLLoop();
+      if (isWall) window.__setFpsCap(60);
+      return;
+    }
     if (waited > 2500 && !fallback) {
       if (setupFallback()) {
         mode = 'fallback';
