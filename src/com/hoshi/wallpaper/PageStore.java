@@ -1,0 +1,138 @@
+package com.hoshi.wallpaper;
+
+import android.content.Context;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.OpenableColumns;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.Charset;
+import java.util.Locale;
+
+/** Holds the active web page (bundled default or a user-picked HTML file with the adapter injected). */
+public class PageStore {
+    private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final int MAX_BYTES = 32 * 1024 * 1024;
+
+    public static File dir(Context c) {
+        File d = new File(c.getFilesDir(), "web");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    public static File current(Context c) {
+        return new File(dir(c), "current.html");
+    }
+
+    public static boolean hasCustom(Context c) {
+        return current(c).isFile();
+    }
+
+    public static String urlFor(Context c) {
+        File f = current(c);
+        return f.isFile() ? "file://" + f.getAbsolutePath() : "file:///android_asset/hoshi.html";
+    }
+
+    public static String displayName(Context c) {
+        String name = Prefs.get(c).getString(Prefs.KEY_PAGE_NAME, "");
+        if (!hasCustom(c) || name == null || name.length() == 0) return "内置 HOSHI MART";
+        return name;
+    }
+
+    static String adapterSource(Context c) throws IOException {
+        InputStream in = c.getAssets().open("adapter.js");
+        try {
+            return decode(readBytes(in));
+        } finally {
+            try { in.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    static String inject(String html, String js) {
+        String tag = "\n<script>\n" + js + "\n</script>\n";
+        int i = html.toLowerCase().lastIndexOf("</body>");
+        if (i >= 0) return html.substring(0, i) + tag + html.substring(i);
+        return html + tag;
+    }
+
+    /** Imports the picked HTML into app storage, injected with the gyro adapter. Returns display name. */
+    public static String importUri(Context c, Uri uri) throws IOException {
+        InputStream in = c.getContentResolver().openInputStream(uri);
+        if (in == null) throw new IOException("无法读取该文件");
+        byte[] bytes;
+        try {
+            bytes = readBytes(in);
+        } finally {
+            try { in.close(); } catch (IOException ignored) {}
+        }
+        String html = decode(bytes);
+        String low = html.toLowerCase(Locale.US);
+        if (!low.contains("<html") && !low.contains("<script") && !low.contains("<!doctype")) {
+            throw new IOException("这个文件看起来不是网页（HTML）");
+        }
+        String out = inject(html, adapterSource(c));
+        File f = current(c);
+        FileOutputStream fo = new FileOutputStream(f);
+        try {
+            fo.write(out.getBytes(UTF8));
+            fo.flush();
+        } finally {
+            try { fo.close(); } catch (IOException ignored) {}
+        }
+        String name = "";
+        Cursor cur = null;
+        try {
+            cur = c.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (cur != null && cur.moveToFirst()) name = cur.getString(0);
+        } catch (Throwable ignored) {
+        } finally {
+            if (cur != null) try { cur.close(); } catch (Throwable ignored) {}
+        }
+        if (name == null) name = "";
+        return name.length() == 0 ? "自定义网页" : name;
+    }
+
+    public static void reset(Context c) {
+        File f = current(c);
+        if (f.isFile()) f.delete();
+    }
+
+    private static byte[] readBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        int total = 0;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > MAX_BYTES) throw new IOException("文件太大（超过 32MB）");
+            bo.write(buf, 0, n);
+        }
+        return bo.toByteArray();
+    }
+
+    /** Decodes UTF-8 by default, but honours a declared gb18030/gbk charset (common for Chinese pages). */
+    private static String decode(byte[] bytes) {
+        Charset cs = UTF8;
+        try {
+            int headLen = Math.min(bytes.length, 4096);
+            String head = new String(bytes, 0, headLen, Charset.forName("ISO-8859-1")).toLowerCase(Locale.US);
+            int i = head.indexOf("charset=");
+            if (i >= 0) {
+                int p = i + 8;
+                int end = p;
+                while (end < head.length() && end - p < 16) {
+                    char ch = head.charAt(end);
+                    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') end++;
+                    else break;
+                }
+                String name = head.substring(p, end);
+                if (name.startsWith("gb")) cs = Charset.forName("GB18030");
+            }
+        } catch (Throwable ignored) {}
+        return new String(bytes, cs);
+    }
+}
